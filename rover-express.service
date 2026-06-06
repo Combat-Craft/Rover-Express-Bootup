@@ -1,0 +1,18 @@
+[Unit]
+Description=Rover Express standalone joystick drive
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=simple
+User=tasc
+SupplementaryGroups=gpio input
+ExecStart=/usr/bin/python3 /usr/local/bin/rover-express
+Restart=no
+TimeoutStopSec=5
+KillSignal=SIGTERM
+Environment=PYTHONUNBUFFERED=1
+Environment=JETSON_MODEL_NAME=JETSON_ORIN_NANO
+
+[Install]
+WantedBy=multi-user.target
