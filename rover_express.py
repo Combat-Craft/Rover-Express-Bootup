@@ -24,9 +24,9 @@ VINT_HUB_SERIAL = 765818
 CONTROLLER_WAIT_SECONDS = 30.0
 CONTROLLER_RECONNECT_SECONDS = 30.0
 CONTROLLER_SCAN_PERIOD_SECONDS = 0.25
-RELAY_SETTLE_SECONDS = 2.0
+RELAY_SETTLE_SECONDS = 5.0
 BRAKE_BEFORE_POWER_OFF_SECONDS = 1.0
-MOTOR_ATTACH_ATTEMPTS = 4
+MOTOR_ATTACH_ATTEMPTS = 5
 MOTOR_ATTACH_TIMEOUT_MS = 2_000
 MOTOR_ATTACH_RETRY_SECONDS = 1.0
 PHIDGET_FAILSAFE_MS = 500
@@ -36,6 +36,13 @@ CONTROL_HZ = 50.0
 NORMAL_SPEED_LIMIT = 0.75
 TURBO_SPEED_LIMIT = 1.0
 JOYSTICK_DEADZONE = 0.08
+STEERING_EXPO = 1.7
+STEERING_LIMIT = 0.55
+PIVOT_THROTTLE_THRESHOLD = 0.10
+PIVOT_SPEED_LIMIT = 0.40
+COMMAND_SLEW_RATE = 1.5
+OUTER_AXLE_MIN_DRIVE_SCALE = 0.65
+DRIVE_COAST_BRAKING_STRENGTH = 0.0
 EXIT_CHORD_HOLD_SECONDS = 2.0
 MOTOR_ACCELERATION = 5.0
 STALL_VELOCITY = 0.0
@@ -133,6 +140,18 @@ def mix_differential_drive(
     return (left / scale * limit, right / scale * limit)
 
 
+def shape_steering(
+    steering: float,
+    exponent: float = STEERING_EXPO,
+    limit: float = STEERING_LIMIT,
+) -> float:
+    """Reduce steering sensitivity near center while retaining full-stick control."""
+    steering = clamp(steering, -1.0, 1.0)
+    exponent = max(1.0, exponent)
+    limit = clamp(limit, 0.0, 1.0)
+    return math.copysign(abs(steering) ** exponent * limit, steering)
+
+
 def drive_commands(
     throttle: float,
     steering: float,
@@ -142,8 +161,81 @@ def drive_commands(
     """Use L2 as the only movement gate."""
     if not deadman:
         return (0.0, 0.0)
+
+    # Treat the small band around neutral as an intentional pivot command.
+    # Outside that band, an inside wheel may slow to zero but cannot reverse;
+    # this avoids turning a moving curve into a high-scrub partial pivot.
+    pivoting = abs(throttle) < PIVOT_THROTTLE_THRESHOLD
+    effective_throttle = 0.0 if pivoting else throttle
+    effective_steering = shape_steering(steering)
     limit = TURBO_SPEED_LIMIT if turbo else NORMAL_SPEED_LIMIT
-    return mix_differential_drive(throttle, steering, limit)
+    left, right = mix_differential_drive(
+        effective_throttle,
+        effective_steering,
+        limit,
+    )
+
+    if pivoting:
+        return (
+            clamp(left, -PIVOT_SPEED_LIMIT, PIVOT_SPEED_LIMIT),
+            clamp(right, -PIVOT_SPEED_LIMIT, PIVOT_SPEED_LIMIT),
+        )
+    if effective_throttle > 0.0:
+        return (max(0.0, left), max(0.0, right))
+    return (min(0.0, left), min(0.0, right))
+
+
+def move_towards(current: float, target: float, max_delta: float) -> float:
+    """Move a scalar toward its target without overshooting."""
+    max_delta = max(0.0, max_delta)
+    return clamp(target, current - max_delta, current + max_delta)
+
+
+def turn_intensity(left: float, right: float) -> float:
+    """Return 0 for straight motion and 1 for a stopped/reversing inside side."""
+    total = abs(left) + abs(right)
+    if total <= 1e-9:
+        return 0.0
+    return clamp(abs(left - right) / total, 0.0, 1.0)
+
+
+def axle_drive_scale(
+    position: str,
+    left: float,
+    right: float,
+    minimum_outer_scale: float = OUTER_AXLE_MIN_DRIVE_SCALE,
+) -> float:
+    """Keep the middle axle primary while progressively unloading outer axles."""
+    if position == "middle":
+        return 1.0
+    minimum_outer_scale = clamp(minimum_outer_scale, 0.0, 1.0)
+    intensity = turn_intensity(left, right)
+    return 1.0 - intensity * (1.0 - minimum_outer_scale)
+
+
+class DriveSlewLimiter:
+    """Rate-limit ordinary drive commands; callers bypass it for safety stops."""
+
+    def __init__(self, rate: float = COMMAND_SLEW_RATE) -> None:
+        self.rate = max(0.0, rate)
+        self.left = 0.0
+        self.right = 0.0
+
+    def reset(self) -> Tuple[float, float]:
+        self.left = 0.0
+        self.right = 0.0
+        return (self.left, self.right)
+
+    def update(
+        self,
+        left_target: float,
+        right_target: float,
+        elapsed: float,
+    ) -> Tuple[float, float]:
+        max_delta = self.rate * max(0.0, elapsed)
+        self.left = move_towards(self.left, left_target, max_delta)
+        self.right = move_towards(self.right, right_target, max_delta)
+        return (self.left, self.right)
 
 
 def valid_motor_topology(motors: Iterable[MotorConfig]) -> bool:
@@ -261,6 +353,7 @@ class RelayController:
 class AttachedMotor:
     config: MotorConfig
     channel: object
+    braking_strength: Optional[float] = None
 
 
 class MotorManager:
@@ -302,6 +395,7 @@ class MotorManager:
         channel.setAcceleration(acceleration)
         channel.setStallVelocity(STALL_VELOCITY)
         channel.setTargetBrakingStrength(TARGET_BRAKING_STRENGTH)
+        attached.braking_strength = TARGET_BRAKING_STRENGTH
 
         try:
             channel.setFailsafeBrakingEnabled(True)
@@ -473,13 +567,54 @@ class MotorManager:
             self._close_channel(attached.channel)
         return failed_configs
 
+    @staticmethod
+    def _set_braking_strength(
+        attached: AttachedMotor,
+        strength: float,
+    ) -> None:
+        if attached.braking_strength == strength:
+            return
+        attached.channel.setTargetBrakingStrength(strength)
+        attached.braking_strength = strength
+
     def command(self, left: float, right: float) -> List[MotorConfig]:
+        maneuvering = max(abs(left), abs(right)) > 1e-9
+        middle_sides = {
+            attached.config.side
+            for attached in self.attached.values()
+            if attached.config.position == "middle"
+        }
+        distribute_by_axle = middle_sides == {"left", "right"}
         for name, attached in list(self.attached.items()):
             side_command = left if attached.config.side == "left" else right
+            drive_scale = (
+                axle_drive_scale(
+                    attached.config.position,
+                    left,
+                    right,
+                )
+                if distribute_by_axle
+                else 1.0
+            )
             target = clamp(
-                side_command * attached.config.direction_sign, -1.0, 1.0
+                side_command
+                * drive_scale
+                * attached.config.direction_sign,
+                -1.0,
+                1.0,
             )
             try:
+                # Front/rear wheels are allowed to freewheel if their reduced
+                # turn command reaches zero. The middle axle remains the
+                # driven/braked turning anchor. Centered controls brake all six.
+                braking_strength = (
+                    DRIVE_COAST_BRAKING_STRENGTH
+                    if maneuvering
+                    and distribute_by_axle
+                    and attached.config.position != "middle"
+                    else TARGET_BRAKING_STRENGTH
+                )
+                self._set_braking_strength(attached, braking_strength)
                 attached.channel.setTargetVelocity(target)
                 try:
                     attached.channel.resetFailsafe()
@@ -493,8 +628,9 @@ class MotorManager:
     def stop_once(self) -> List[MotorConfig]:
         for name, attached in list(self.attached.items()):
             try:
-                attached.channel.setTargetBrakingStrength(
-                    TARGET_BRAKING_STRENGTH
+                self._set_braking_strength(
+                    attached,
+                    TARGET_BRAKING_STRENGTH,
                 )
                 attached.channel.setTargetVelocity(0.0)
                 try:
@@ -832,7 +968,9 @@ class RoverExpress:
         assert self.motors is not None
 
         exit_hold = HoldChord(EXIT_CHORD_HOLD_SECONDS)
+        slew_limiter = DriveSlewLimiter()
         period = 1.0 / CONTROL_HZ
+        last_command_at = time.monotonic()
         LOG.info("Drive ready: hold L2 to move; release L2 to stop")
 
         while not self.stop_event.is_set():
@@ -851,17 +989,33 @@ class RoverExpress:
             preexisting_failures = self.motors.consume_failures()
             if not self._handle_motor_losses(preexisting_failures):
                 return "invalid_topology"
+            if preexisting_failures:
+                slew_limiter.reset()
 
-            left, right = drive_commands(
+            left_target, right_target = drive_commands(
                 throttle,
                 steering,
                 self.gamepad.deadman,
                 self.gamepad.turbo,
             )
+            command_at = time.monotonic()
+            elapsed_since_command = command_at - last_command_at
+            last_command_at = command_at
+            if self.gamepad.deadman:
+                left, right = slew_limiter.update(
+                    left_target,
+                    right_target,
+                    elapsed_since_command,
+                )
+            else:
+                # A released dead-man is a safety stop, never a smoothed input.
+                left, right = slew_limiter.reset()
 
             command_failures = self.motors.command(left, right)
             if not self._handle_motor_losses(command_failures):
                 return "invalid_topology"
+            if command_failures:
+                slew_limiter.reset()
 
             elapsed = time.monotonic() - loop_started
             if elapsed < period:

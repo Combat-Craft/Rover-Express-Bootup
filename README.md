@@ -94,10 +94,29 @@ right_command = throttle - steering
 ```
 
 If either side exceeds full scale, both commands are normalized together so
-the steering ratio is preserved. The resulting command is then limited to:
+the steering ratio is preserved. Before mixing, steering uses an exponential
+response curve and a 55% authority limit to provide finer control around the
+stick center. During a moving curve, the inside wheels may slow to zero but do
+not reverse. With throttle near neutral, in-place turns remain available but
+are limited to 40% motor duty to reduce tire scrub and drivetrain stress.
+
+Ordinary drive commands are slew-limited to 1.5 duty cycle/s. Releasing `L2`,
+controller loss, motor loss, and shutdown bypass this smoothing and command a
+stop immediately. The resulting straight-line command is limited to:
 
 - Normal mode: `-0.75` to `+0.75`
 - Turbo while holding `R2`: `-1.0` to `+1.0`
+
+The six independently controlled motors also use turn-dependent axle drive
+distribution. All axles receive equal drive while moving straight. As turning
+demand increases, front/rear drive is progressively reduced to 65% while the
+middle axle remains at 100%, making the middle axle the primary turning axle.
+Front/rear motors use zero braking strength during an active maneuver so an
+unloaded wheel can freewheel instead of dragging when its target reaches zero.
+This distribution activates only when both middle motors are attached; a
+degraded topology retains equal axle commands and full braking behavior.
+Centered controls, `L2` release, controller or motor loss, and every shutdown
+path restore full braking before commanding zero velocity.
 
 An 8% joystick deadzone removes small stick drift. Commands are updated at
 50 Hz.
@@ -631,9 +650,9 @@ The main tuning values are grouped near the top of `rover_express.py`.
 | `VINT_HUB_SERIAL` | `765818` | Phidgets hub serial number |
 | `CONTROLLER_WAIT_SECONDS` | `30.0` | Initial controller timeout |
 | `CONTROLLER_RECONNECT_SECONDS` | `30.0` | Reconnection timeout |
-| `RELAY_SETTLE_SECONDS` | `2.0` | Delay after relay power-on |
+| `RELAY_SETTLE_SECONDS` | `5.0` | Delay after relay power-on |
 | `BRAKE_BEFORE_POWER_OFF_SECONDS` | `1.0` | Braking period before relay cutoff |
-| `MOTOR_ATTACH_ATTEMPTS` | `4` | Attachment attempts per motor |
+| `MOTOR_ATTACH_ATTEMPTS` | `5` | Attachment attempts per motor |
 | `MOTOR_ATTACH_TIMEOUT_MS` | `2000` | Timeout for each attempt |
 | `PHIDGET_FAILSAFE_MS` | `500` | Device-native watchdog timeout |
 | `CONTROL_HZ` | `50.0` | Joystick command frequency |
@@ -645,6 +664,13 @@ The main tuning values are grouped near the top of `rover_express.py`.
 | `NORMAL_SPEED_LIMIT` | `0.75` | Standard maximum duty cycle |
 | `TURBO_SPEED_LIMIT` | `1.0` | Maximum while holding `R2` |
 | `JOYSTICK_DEADZONE` | `0.08` | Stick drift suppression |
+| `STEERING_EXPO` | `1.7` | Steering response curve; larger is softer near center |
+| `STEERING_LIMIT` | `0.55` | Maximum steering input passed to the mixer |
+| `PIVOT_THROTTLE_THRESHOLD` | `0.10` | Throttle band treated as an in-place turn |
+| `PIVOT_SPEED_LIMIT` | `0.40` | Maximum duty during an in-place turn |
+| `COMMAND_SLEW_RATE` | `1.5` | Maximum ordinary command change per second |
+| `OUTER_AXLE_MIN_DRIVE_SCALE` | `0.65` | Front/rear drive at maximum turning demand |
+| `DRIVE_COAST_BRAKING_STRENGTH` | `0.0` | Braking applied to unloaded outer axles while driving |
 | `EXIT_CHORD_HOLD_SECONDS` | `2.0` | Manual exit hold duration |
 | `MOTOR_ACCELERATION` | `5.0` | BLDC acceleration setting |
 | `STALL_VELOCITY` | `0.0` | Stall protection setting |
@@ -668,7 +694,9 @@ python3 -m unittest discover -s tests -v
 It covers:
 
 - joystick normalization and deadzone behavior,
-- normal and turbo differential-drive mixing,
+- normal/turbo mixing and softened steering response,
+- pivot limiting, inside-wheel reversal prevention, and command slew limiting,
+- turn-dependent axle drive distribution and safety-stop brake restoration,
 - 2-, 3-, and 5-motor topology examples,
 - rejection of one-sided motor configurations,
 - confirmed hub-port direction signs,

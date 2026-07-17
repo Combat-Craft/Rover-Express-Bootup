@@ -58,6 +58,16 @@ class AxisTests(unittest.TestCase):
 
 
 class MixingTests(unittest.TestCase):
+    def test_steering_expo_softens_small_inputs(self):
+        shaped = rover.shape_steering(0.25)
+        linear = 0.25 * rover.STEERING_LIMIT
+        self.assertGreater(shaped, 0.0)
+        self.assertLess(shaped, linear)
+        self.assertAlmostEqual(
+            rover.shape_steering(-1.0),
+            -rover.STEERING_LIMIT,
+        )
+
     def test_l2_is_the_only_movement_gate(self):
         self.assertEqual(
             rover.drive_commands(1.0, 0.0, deadman=False, turbo=False),
@@ -73,6 +83,36 @@ class MixingTests(unittest.TestCase):
             rover.drive_commands(1.0, 0.0, deadman=True, turbo=True),
             (1.0, 1.0),
         )
+
+    def test_in_place_turn_is_limited_in_normal_and_turbo_modes(self):
+        expected = (rover.PIVOT_SPEED_LIMIT, -rover.PIVOT_SPEED_LIMIT)
+        self.assertEqual(
+            rover.drive_commands(0.0, 1.0, deadman=True, turbo=False),
+            expected,
+        )
+        self.assertEqual(
+            rover.drive_commands(0.0, 1.0, deadman=True, turbo=True),
+            expected,
+        )
+
+    def test_moving_curve_does_not_reverse_inside_wheels(self):
+        left, right = rover.drive_commands(
+            0.2,
+            1.0,
+            deadman=True,
+            turbo=False,
+        )
+        self.assertGreater(left, 0.0)
+        self.assertEqual(right, 0.0)
+
+        left, right = rover.drive_commands(
+            -0.2,
+            -1.0,
+            deadman=True,
+            turbo=False,
+        )
+        self.assertLess(left, 0.0)
+        self.assertEqual(right, 0.0)
 
     def test_straight_drive_uses_normal_limit(self):
         left, right = rover.mix_differential_drive(1.0, 0.0, 0.75)
@@ -90,6 +130,18 @@ class MixingTests(unittest.TestCase):
     def test_speed_limit_is_clamped(self):
         left, right = rover.mix_differential_drive(1.0, 0.0, 2.0)
         self.assertEqual((left, right), (1.0, 1.0))
+
+    def test_outer_axles_are_progressively_unloaded_during_turns(self):
+        self.assertEqual(rover.turn_intensity(0.75, 0.75), 0.0)
+        self.assertEqual(rover.axle_drive_scale("front", 0.75, 0.75), 1.0)
+        self.assertEqual(rover.axle_drive_scale("middle", 0.75, 0.0), 1.0)
+        self.assertEqual(
+            rover.axle_drive_scale("rear", 0.75, 0.0),
+            rover.OUTER_AXLE_MIN_DRIVE_SCALE,
+        )
+        gentle_scale = rover.axle_drive_scale("front", 0.5, 0.25)
+        self.assertGreater(gentle_scale, rover.OUTER_AXLE_MIN_DRIVE_SCALE)
+        self.assertLess(gentle_scale, 1.0)
 
 
 class TopologyTests(unittest.TestCase):
@@ -149,6 +201,20 @@ class SafetyStateTests(unittest.TestCase):
         self.assertFalse(chord.update(False, 12.1))
         self.assertFalse(chord.update(True, 20.0))
 
+    def test_drive_slew_limiter_controls_rate_and_resets_immediately(self):
+        limiter = rover.DriveSlewLimiter(rate=1.5)
+        left, right = limiter.update(0.75, -0.75, 0.1)
+        self.assertAlmostEqual(left, 0.15)
+        self.assertAlmostEqual(right, -0.15)
+        left, right = limiter.update(0.75, -0.75, 0.1)
+        self.assertAlmostEqual(left, 0.3)
+        self.assertAlmostEqual(right, -0.3)
+        self.assertEqual(limiter.reset(), (0.0, 0.0))
+
+    def test_drive_slew_limiter_does_not_overshoot(self):
+        limiter = rover.DriveSlewLimiter(rate=1.5)
+        self.assertEqual(limiter.update(0.1, -0.1, 1.0), (0.1, -0.1))
+
 
 class FakeChannel:
     def __init__(self):
@@ -181,13 +247,77 @@ class MotorCommandTests(unittest.TestCase):
         return manager
 
     def test_commands_apply_confirmed_side_direction_signs(self):
-        left = rover.MOTOR_CONFIGS[0]
-        right = rover.MOTOR_CONFIGS[-1]
+        left = rover.MOTOR_CONFIGS[1]
+        right = rover.MOTOR_CONFIGS[4]
         manager = self.manager_with(left, right)
 
         self.assertEqual(manager.command(0.5, 0.25), [])
         self.assertEqual(manager.attached[left.name].channel.velocities, [-0.5])
         self.assertEqual(manager.attached[right.name].channel.velocities, [0.25])
+
+    def test_turn_uses_middle_axle_and_unloads_front_and_rear(self):
+        manager = self.manager_with(*rover.MOTOR_CONFIGS)
+
+        self.assertEqual(manager.command(0.75, 0.0), [])
+
+        expected_outer = 0.75 * rover.OUTER_AXLE_MIN_DRIVE_SCALE
+        front_left = manager.attached["front_left"]
+        middle_left = manager.attached["middle_left"]
+        rear_left = manager.attached["rear_left"]
+        self.assertEqual(front_left.channel.velocities, [-expected_outer])
+        self.assertEqual(middle_left.channel.velocities, [-0.75])
+        self.assertEqual(rear_left.channel.velocities, [-expected_outer])
+
+        front_right = manager.attached["front_right"]
+        middle_right = manager.attached["middle_right"]
+        rear_right = manager.attached["rear_right"]
+        self.assertEqual(front_right.channel.velocities, [0.0])
+        self.assertEqual(middle_right.channel.velocities, [0.0])
+        self.assertEqual(rear_right.channel.velocities, [0.0])
+        self.assertEqual(
+            front_right.channel.braking,
+            [rover.DRIVE_COAST_BRAKING_STRENGTH],
+        )
+        self.assertEqual(
+            middle_right.channel.braking,
+            [rover.TARGET_BRAKING_STRENGTH],
+        )
+
+    def test_zero_command_restores_full_braking_after_outer_axle_coast(self):
+        front_left = rover.MOTOR_CONFIGS[0]
+        manager = self.manager_with(*rover.MOTOR_CONFIGS)
+        attached = manager.attached[front_left.name]
+
+        self.assertEqual(manager.command(0.5, 0.25), [])
+        self.assertEqual(
+            attached.channel.braking,
+            [rover.DRIVE_COAST_BRAKING_STRENGTH],
+        )
+
+        self.assertEqual(manager.command(0.0, 0.0), [])
+        self.assertEqual(
+            attached.channel.braking,
+            [
+                rover.DRIVE_COAST_BRAKING_STRENGTH,
+                rover.TARGET_BRAKING_STRENGTH,
+            ],
+        )
+        self.assertEqual(attached.channel.velocities[-1], 0.0)
+
+    def test_axle_distribution_is_disabled_without_both_middle_motors(self):
+        front_left = rover.MOTOR_CONFIGS[0]
+        rear_right = rover.MOTOR_CONFIGS[3]
+        manager = self.manager_with(front_left, rear_right)
+
+        self.assertEqual(manager.command(0.75, 0.0), [])
+        left = manager.attached[front_left.name]
+        right = manager.attached[rear_right.name]
+        self.assertEqual(left.channel.velocities, [-0.75])
+        self.assertEqual(right.channel.velocities, [0.0])
+        self.assertEqual(
+            right.channel.braking,
+            [rover.TARGET_BRAKING_STRENGTH],
+        )
 
     def test_stop_enables_braking_and_zero_velocity(self):
         left = rover.MOTOR_CONFIGS[0]
