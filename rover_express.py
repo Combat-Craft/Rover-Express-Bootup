@@ -24,7 +24,7 @@ VINT_HUB_SERIAL = 765818
 CONTROLLER_WAIT_SECONDS = 30.0
 CONTROLLER_RECONNECT_SECONDS = 30.0
 CONTROLLER_SCAN_PERIOD_SECONDS = 0.25
-RELAY_SETTLE_SECONDS = 5.0
+RELAY_SETTLE_SECONDS = 10.0
 BRAKE_BEFORE_POWER_OFF_SECONDS = 1.0
 MOTOR_ATTACH_ATTEMPTS = 5
 MOTOR_ATTACH_TIMEOUT_MS = 2_000
@@ -41,7 +41,8 @@ STEERING_LIMIT = 0.55
 PIVOT_THROTTLE_THRESHOLD = 0.10
 PIVOT_SPEED_LIMIT = 0.40
 COMMAND_SLEW_RATE = 1.5
-OUTER_AXLE_MIN_DRIVE_SCALE = 0.65
+CORNER_STEERING_SCALE = 1.0
+MIDDLE_STEERING_SCALE = 0.55
 DRIVE_COAST_BRAKING_STRENGTH = 0.0
 EXIT_CHORD_HOLD_SECONDS = 2.0
 MOTOR_ACCELERATION = 5.0
@@ -191,26 +192,30 @@ def move_towards(current: float, target: float, max_delta: float) -> float:
     return clamp(target, current - max_delta, current + max_delta)
 
 
-def turn_intensity(left: float, right: float) -> float:
-    """Return 0 for straight motion and 1 for a stopped/reversing inside side."""
-    total = abs(left) + abs(right)
-    if total <= 1e-9:
-        return 0.0
-    return clamp(abs(left - right) / total, 0.0, 1.0)
-
-
-def axle_drive_scale(
+def axle_steering_scale(
     position: str,
+    corner_scale: float = CORNER_STEERING_SCALE,
+    middle_scale: float = MIDDLE_STEERING_SCALE,
+) -> float:
+    """Scale steering only: corners stay strong, middle wheels unload."""
+    if position == "middle":
+        return clamp(middle_scale, 0.0, 1.0)
+    return clamp(corner_scale, 0.0, 1.0)
+
+
+def axle_weighted_command(
+    position: str,
+    side: str,
     left: float,
     right: float,
-    minimum_outer_scale: float = OUTER_AXLE_MIN_DRIVE_SCALE,
 ) -> float:
-    """Keep the middle axle primary while progressively unloading outer axles."""
-    if position == "middle":
-        return 1.0
-    minimum_outer_scale = clamp(minimum_outer_scale, 0.0, 1.0)
-    intensity = turn_intensity(left, right)
-    return 1.0 - intensity * (1.0 - minimum_outer_scale)
+    """Apply axle weighting to steering without changing straight throttle."""
+    throttle_component = (left + right) / 2.0
+    steering_component = (left - right) / 2.0
+    steering_component *= axle_steering_scale(position)
+    if side == "left":
+        return clamp(throttle_component + steering_component, -1.0, 1.0)
+    return clamp(throttle_component - steering_component, -1.0, 1.0)
 
 
 class DriveSlewLimiter:
@@ -586,32 +591,30 @@ class MotorManager:
         }
         distribute_by_axle = middle_sides == {"left", "right"}
         for name, attached in list(self.attached.items()):
-            side_command = left if attached.config.side == "left" else right
-            drive_scale = (
-                axle_drive_scale(
+            side_command = (
+                axle_weighted_command(
                     attached.config.position,
+                    attached.config.side,
                     left,
                     right,
                 )
                 if distribute_by_axle
-                else 1.0
+                else (left if attached.config.side == "left" else right)
             )
             target = clamp(
-                side_command
-                * drive_scale
-                * attached.config.direction_sign,
+                side_command * attached.config.direction_sign,
                 -1.0,
                 1.0,
             )
             try:
-                # Front/rear wheels are allowed to freewheel if their reduced
-                # turn command reaches zero. The middle axle remains the
-                # driven/braked turning anchor. Centered controls brake all six.
+                # Middle wheels get the reduced steering command and are
+                # allowed to freewheel during maneuvers. Corners stay driven
+                # as the primary turning wheels. Centered controls brake all.
                 braking_strength = (
                     DRIVE_COAST_BRAKING_STRENGTH
                     if maneuvering
                     and distribute_by_axle
-                    and attached.config.position != "middle"
+                    and attached.config.position == "middle"
                     else TARGET_BRAKING_STRENGTH
                 )
                 self._set_braking_strength(attached, braking_strength)

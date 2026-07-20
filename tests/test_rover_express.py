@@ -131,17 +131,27 @@ class MixingTests(unittest.TestCase):
         left, right = rover.mix_differential_drive(1.0, 0.0, 2.0)
         self.assertEqual((left, right), (1.0, 1.0))
 
-    def test_outer_axles_are_progressively_unloaded_during_turns(self):
-        self.assertEqual(rover.turn_intensity(0.75, 0.75), 0.0)
-        self.assertEqual(rover.axle_drive_scale("front", 0.75, 0.75), 1.0)
-        self.assertEqual(rover.axle_drive_scale("middle", 0.75, 0.0), 1.0)
-        self.assertEqual(
-            rover.axle_drive_scale("rear", 0.75, 0.0),
-            rover.OUTER_AXLE_MIN_DRIVE_SCALE,
-        )
-        gentle_scale = rover.axle_drive_scale("front", 0.5, 0.25)
-        self.assertGreater(gentle_scale, rover.OUTER_AXLE_MIN_DRIVE_SCALE)
-        self.assertLess(gentle_scale, 1.0)
+    def test_axle_weighting_preserves_straight_throttle(self):
+        for position in ("front", "middle", "rear"):
+            self.assertEqual(
+                rover.axle_weighted_command(position, "left", 0.5, 0.5),
+                0.5,
+            )
+            self.assertEqual(
+                rover.axle_weighted_command(position, "right", 0.5, 0.5),
+                0.5,
+            )
+
+    def test_axle_weighting_reduces_middle_steering_only(self):
+        front_left = rover.axle_weighted_command("front", "left", 0.4, -0.4)
+        middle_left = rover.axle_weighted_command("middle", "left", 0.4, -0.4)
+        rear_right = rover.axle_weighted_command("rear", "right", 0.4, -0.4)
+        middle_right = rover.axle_weighted_command("middle", "right", 0.4, -0.4)
+
+        self.assertEqual(front_left, 0.4)
+        self.assertAlmostEqual(middle_left, 0.4 * rover.MIDDLE_STEERING_SCALE)
+        self.assertEqual(rear_right, -0.4)
+        self.assertAlmostEqual(middle_right, -0.4 * rover.MIDDLE_STEERING_SCALE)
 
 
 class TopologyTests(unittest.TestCase):
@@ -247,46 +257,18 @@ class MotorCommandTests(unittest.TestCase):
         return manager
 
     def test_commands_apply_confirmed_side_direction_signs(self):
-        left = rover.MOTOR_CONFIGS[1]
-        right = rover.MOTOR_CONFIGS[4]
+        left = rover.MOTOR_CONFIGS[0]
+        right = rover.MOTOR_CONFIGS[3]
         manager = self.manager_with(left, right)
 
         self.assertEqual(manager.command(0.5, 0.25), [])
         self.assertEqual(manager.attached[left.name].channel.velocities, [-0.5])
         self.assertEqual(manager.attached[right.name].channel.velocities, [0.25])
 
-    def test_turn_uses_middle_axle_and_unloads_front_and_rear(self):
+    def test_zero_command_restores_full_braking_after_middle_axle_coast(self):
+        middle_left = rover.MOTOR_CONFIGS[1]
         manager = self.manager_with(*rover.MOTOR_CONFIGS)
-
-        self.assertEqual(manager.command(0.75, 0.0), [])
-
-        expected_outer = 0.75 * rover.OUTER_AXLE_MIN_DRIVE_SCALE
-        front_left = manager.attached["front_left"]
-        middle_left = manager.attached["middle_left"]
-        rear_left = manager.attached["rear_left"]
-        self.assertEqual(front_left.channel.velocities, [-expected_outer])
-        self.assertEqual(middle_left.channel.velocities, [-0.75])
-        self.assertEqual(rear_left.channel.velocities, [-expected_outer])
-
-        front_right = manager.attached["front_right"]
-        middle_right = manager.attached["middle_right"]
-        rear_right = manager.attached["rear_right"]
-        self.assertEqual(front_right.channel.velocities, [0.0])
-        self.assertEqual(middle_right.channel.velocities, [0.0])
-        self.assertEqual(rear_right.channel.velocities, [0.0])
-        self.assertEqual(
-            front_right.channel.braking,
-            [rover.DRIVE_COAST_BRAKING_STRENGTH],
-        )
-        self.assertEqual(
-            middle_right.channel.braking,
-            [rover.TARGET_BRAKING_STRENGTH],
-        )
-
-    def test_zero_command_restores_full_braking_after_outer_axle_coast(self):
-        front_left = rover.MOTOR_CONFIGS[0]
-        manager = self.manager_with(*rover.MOTOR_CONFIGS)
-        attached = manager.attached[front_left.name]
+        attached = manager.attached[middle_left.name]
 
         self.assertEqual(manager.command(0.5, 0.25), [])
         self.assertEqual(
@@ -327,6 +309,25 @@ class MotorCommandTests(unittest.TestCase):
         channel = manager.attached[left.name].channel
         self.assertEqual(channel.braking, [rover.TARGET_BRAKING_STRENGTH])
         self.assertEqual(channel.velocities, [0.0])
+
+    def test_middle_wheels_get_lower_steering_command_when_pair_is_attached(self):
+        manager = self.manager_with(*rover.MOTOR_CONFIGS)
+
+        self.assertEqual(manager.command(0.4, -0.4), [])
+
+        front_left = manager.attached["front_left"].channel.velocities[-1]
+        middle_left = manager.attached["middle_left"].channel.velocities[-1]
+        rear_left = manager.attached["rear_left"].channel.velocities[-1]
+        rear_right = manager.attached["rear_right"].channel.velocities[-1]
+        middle_right = manager.attached["middle_right"].channel.velocities[-1]
+        front_right = manager.attached["front_right"].channel.velocities[-1]
+
+        self.assertGreater(abs(front_left), abs(middle_left))
+        self.assertGreater(abs(rear_left), abs(middle_left))
+        self.assertGreater(abs(rear_right), abs(middle_right))
+        self.assertGreater(abs(front_right), abs(middle_right))
+        self.assertAlmostEqual(abs(middle_left), 0.4 * rover.MIDDLE_STEERING_SCALE)
+        self.assertAlmostEqual(abs(middle_right), 0.4 * rover.MIDDLE_STEERING_SCALE)
 
 
 if __name__ == "__main__":

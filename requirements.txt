@@ -1,2 +1,2 @@
 evdev
-Phidget22
+Phidget22==1.25.20260408
