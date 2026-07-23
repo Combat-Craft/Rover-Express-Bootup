@@ -62,6 +62,67 @@ class MotorConfig:
     channel: int = 0
 
 
+@dataclass(frozen=True)
+class ControllerProfile:
+    """Known evdev control mapping for one controller family."""
+
+    name: str
+    match_names: Tuple[str, ...]
+    throttle_axis: str
+    throttle_invert: bool
+    steering_axis: str
+    steering_invert: bool = False
+    deadman_buttons: Tuple[str, ...] = ()
+    deadman_axes: Tuple[str, ...] = ()
+    turbo_buttons: Tuple[str, ...] = ()
+    turbo_axes: Tuple[str, ...] = ()
+    exit_buttons: Tuple[str, str] = ("BTN_SELECT", "BTN_START")
+    analog_press_threshold: float = 0.5
+
+    def axis_names(self) -> Tuple[str, ...]:
+        names = (
+            self.throttle_axis,
+            self.steering_axis,
+            *self.deadman_axes,
+            *self.turbo_axes,
+        )
+        return tuple(dict.fromkeys(names))
+
+    def matches_name(self, device_name: str) -> bool:
+        normalized = device_name.casefold()
+        return any(name.casefold() in normalized for name in self.match_names)
+
+
+F310_CONTROLLER_PROFILE = ControllerProfile(
+    name="Logitech F310",
+    match_names=("logitech gamepad f310", "logitech f310", "g f310"),
+    throttle_axis="ABS_Y",
+    throttle_invert=True,
+    steering_axis="ABS_RX",
+    deadman_axes=("ABS_Z",),
+    turbo_axes=("ABS_RZ",),
+    deadman_buttons=("BTN_TL2",),
+    turbo_buttons=("BTN_TR2",),
+)
+
+PS4_CONTROLLER_PROFILE = ControllerProfile(
+    name="PS4 controller",
+    match_names=("wireless controller", "dualshock", "sony"),
+    throttle_axis="ABS_Y",
+    throttle_invert=True,
+    # NVIDIA's 5.15 Sony driver exposes DS4 right-stick X as ABS_Z.
+    steering_axis="ABS_Z",
+    # This controller/driver reports physical L2/R2 presses as TL/TR.
+    deadman_buttons=("BTN_TL",),
+    turbo_buttons=("BTN_TR",),
+)
+
+CONTROLLER_PROFILES: Tuple[ControllerProfile, ...] = (
+    F310_CONTROLLER_PROFILE,
+    PS4_CONTROLLER_PROFILE,
+)
+
+
 MOTOR_CONFIGS: Tuple[MotorConfig, ...] = (
     MotorConfig("front_left", "left", "front", 0, 32, -1.0),
     MotorConfig("middle_left", "left", "middle", 1, 33, -1.0),
@@ -159,7 +220,7 @@ def drive_commands(
     deadman: bool,
     turbo: bool,
 ) -> Tuple[float, float]:
-    """Use L2 as the only movement gate."""
+    """Use the controller's dead-man trigger as the only movement gate."""
     if not deadman:
         return (0.0, 0.0)
 
@@ -665,11 +726,17 @@ class MotorManager:
 
 
 class Gamepad:
-    """Small evdev adapter using standard Linux gamepad event codes."""
+    """Small evdev adapter using a detected controller profile."""
 
-    def __init__(self, device: object, ecodes: object) -> None:
+    def __init__(
+        self,
+        device: object,
+        ecodes: object,
+        profile: ControllerProfile,
+    ) -> None:
         self.device = device
         self.ecodes = ecodes
+        self.profile = profile
         self.selector = selectors.DefaultSelector()
         self.selector.register(device.fd, selectors.EVENT_READ)
         self.axis_values: Dict[int, int] = {}
@@ -686,8 +753,12 @@ class Gamepad:
     def path(self) -> str:
         return str(self.device.path)
 
+    def _code(self, name: str) -> int:
+        return int(getattr(self.ecodes, name))
+
     def _refresh_state(self) -> None:
-        for code in (self.ecodes.ABS_Y, self.ecodes.ABS_Z):
+        for axis_name in self.profile.axis_names():
+            code = self._code(axis_name)
             info = self.device.absinfo(code)
             self.axis_info[code] = info
             self.axis_values[code] = info.value
@@ -704,30 +775,65 @@ class Gamepad:
             normalized *= -1.0
         return apply_deadzone(normalized)
 
+    def _analog_pressed(self, axis_name: str) -> bool:
+        code = self._code(axis_name)
+        info = self.axis_info.get(code)
+        if info is None:
+            return False
+        value = self.axis_values.get(code, getattr(info, "value", info.min))
+        if info.max <= info.min:
+            return False
+        pressure = clamp(
+            (value - info.min) / (info.max - info.min),
+            0.0,
+            1.0,
+        )
+        return pressure >= self.profile.analog_press_threshold
+
+    def _pressed(
+        self,
+        button_names: Sequence[str],
+        axis_names: Sequence[str],
+    ) -> bool:
+        for button_name in button_names:
+            code = getattr(self.ecodes, button_name, None)
+            if code is not None and code in self.pressed_keys:
+                return True
+        return any(self._analog_pressed(axis_name) for axis_name in axis_names)
+
     @property
     def throttle(self) -> float:
-        return self._axis(self.ecodes.ABS_Y, invert=True)
+        return self._axis(
+            self._code(self.profile.throttle_axis),
+            invert=self.profile.throttle_invert,
+        )
 
     @property
     def steering(self) -> float:
-        # NVIDIA's 5.15 Sony driver exposes DS4 right-stick X as ABS_Z.
-        return self._axis(self.ecodes.ABS_Z)
+        return self._axis(
+            self._code(self.profile.steering_axis),
+            invert=self.profile.steering_invert,
+        )
 
     @property
     def deadman(self) -> bool:
-        # This controller/driver reports the physical L2 press as BTN_TL.
-        return self.ecodes.BTN_TL in self.pressed_keys
+        return self._pressed(
+            self.profile.deadman_buttons,
+            self.profile.deadman_axes,
+        )
 
     @property
     def turbo(self) -> bool:
-        # This controller/driver reports the physical R2 press as BTN_TR.
-        return self.ecodes.BTN_TR in self.pressed_keys
+        return self._pressed(
+            self.profile.turbo_buttons,
+            self.profile.turbo_axes,
+        )
 
     @property
     def exit_chord(self) -> bool:
-        return (
-            self.ecodes.BTN_SELECT in self.pressed_keys
-            and self.ecodes.BTN_START in self.pressed_keys
+        return all(
+            getattr(self.ecodes, button_name, None) in self.pressed_keys
+            for button_name in self.profile.exit_buttons
         )
 
     def poll(self, timeout: float) -> bool:
@@ -742,7 +848,10 @@ class Gamepad:
             if not ready:
                 return True
             for event in self.device.read():
-                if event.type == self.ecodes.EV_ABS and event.code in self.axis_values:
+                if (
+                    event.type == self.ecodes.EV_ABS
+                    and event.code in self.axis_values
+                ):
                     self.axis_values[event.code] = event.value
                 elif event.type == self.ecodes.EV_KEY:
                     if event.value:
@@ -789,32 +898,120 @@ class GamepadFinder:
         self.list_devices = list_devices
         self._permission_warning_shown = False
 
-    def _compatibility(
-        self, device: object
+    def _code(self, name: str) -> Optional[int]:
+        value = getattr(self.ecodes, name, None)
+        return int(value) if value is not None else None
+
+    def _code_label(self, table_name: str, code: Optional[int], name: str) -> str:
+        if code is None:
+            return name
+        table = getattr(self.ecodes, table_name, {})
+        return str(table.get(code, name))
+
+    def _buttons_present(
+        self,
+        names: Sequence[str],
+        key_codes: Set[int],
+    ) -> bool:
+        return any(
+            code is not None and code in key_codes
+            for code in (self._code(name) for name in names)
+        )
+
+    def _axes_present(self, names: Sequence[str], abs_codes: Set[int]) -> bool:
+        return any(
+            code is not None and code in abs_codes
+            for code in (self._code(name) for name in names)
+        )
+
+    def _profile_compatibility(
+        self,
+        device: object,
+        profile: ControllerProfile,
     ) -> Tuple[bool, List[str], List[str]]:
         capabilities = device.capabilities()
         abs_codes = capability_codes(capabilities.get(self.ecodes.EV_ABS, []))
         key_codes = capability_codes(capabilities.get(self.ecodes.EV_KEY, []))
-        required_axes = {self.ecodes.ABS_Y, self.ecodes.ABS_Z}
-        required_keys = {
-            self.ecodes.BTN_TL,
-            self.ecodes.BTN_TR,
-            self.ecodes.BTN_SELECT,
-            self.ecodes.BTN_START,
-        }
+
         missing_axes = [
-            str(self.ecodes.ABS.get(code, code))
-            for code in sorted(required_axes - abs_codes)
+            self._code_label("ABS", code, axis_name)
+            for axis_name in (profile.throttle_axis, profile.steering_axis)
+            for code in (self._code(axis_name),)
+            if code is None or code not in abs_codes
         ]
-        missing_keys = [
-            str(self.ecodes.BTN.get(code, self.ecodes.KEY.get(code, code)))
-            for code in sorted(required_keys - key_codes)
-        ]
+
+        missing_keys: List[str] = []
+        for button_name in profile.exit_buttons:
+            code = self._code(button_name)
+            if code is None or code not in key_codes:
+                missing_keys.append(
+                    self._code_label("BTN", code, button_name)
+                )
+
+        control_options = (
+            (
+                profile.deadman_buttons,
+                profile.deadman_axes,
+                "dead-man",
+            ),
+            (
+                profile.turbo_buttons,
+                profile.turbo_axes,
+                "turbo",
+            ),
+        )
+        for button_names, axis_names, label in control_options:
+            if self._buttons_present(
+                button_names, key_codes
+            ) or self._axes_present(axis_names, abs_codes):
+                continue
+            axis_labels = [
+                self._code_label("ABS", self._code(name), name)
+                for name in axis_names
+            ]
+            button_labels = [
+                self._code_label("BTN", self._code(name), name)
+                for name in button_names
+            ]
+            if axis_labels:
+                missing_axes.append(f"{label}: {' or '.join(axis_labels)}")
+            if button_labels:
+                missing_keys.append(f"{label}: {' or '.join(button_labels)}")
+
         return not missing_axes and not missing_keys, missing_axes, missing_keys
 
+    def _matching_profile(
+        self, device: object
+    ) -> Tuple[Optional[ControllerProfile], List[str], List[str]]:
+        candidates: List[Tuple[int, ControllerProfile]] = []
+        closest_missing_axes: List[str] = []
+        closest_missing_keys: List[str] = []
+        closest_score = -1
+
+        for index, profile in enumerate(CONTROLLER_PROFILES):
+            compatible, missing_axes, missing_keys = self._profile_compatibility(
+                device, profile
+            )
+            score = len(missing_axes) + len(missing_keys)
+            if closest_score < 0 or score < closest_score:
+                closest_score = score
+                closest_missing_axes = missing_axes
+                closest_missing_keys = missing_keys
+            if not compatible:
+                continue
+            priority = len(CONTROLLER_PROFILES) - index
+            if profile.matches_name(str(device.name)):
+                priority += 100
+            candidates.append((priority, profile))
+
+        if not candidates:
+            return None, closest_missing_axes, closest_missing_keys
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1], [], []
+
     def _is_compatible(self, device: object) -> bool:
-        compatible, _, _ = self._compatibility(device)
-        return compatible
+        profile, _, _ = self._matching_profile(device)
+        return profile is not None
 
     def find(self) -> Optional[Gamepad]:
         try:
@@ -831,8 +1028,9 @@ class GamepadFinder:
             device = None
             try:
                 device = self.input_device_class(path)
-                if self._is_compatible(device):
-                    gamepad = Gamepad(device, self.ecodes)
+                profile, _, _ = self._matching_profile(device)
+                if profile is not None:
+                    gamepad = Gamepad(device, self.ecodes, profile)
                     device = None
                     return gamepad
             except PermissionError:
@@ -857,7 +1055,12 @@ class GamepadFinder:
         while not stop_event.is_set() and time.monotonic() < deadline:
             gamepad = self.find()
             if gamepad is not None:
-                LOG.info("Controller connected: %s (%s)", gamepad.name, gamepad.path)
+                LOG.info(
+                    "Controller connected: %s (%s) using %s mapping",
+                    gamepad.name,
+                    gamepad.path,
+                    gamepad.profile.name,
+                )
                 return gamepad
             stop_event.wait(
                 min(CONTROLLER_SCAN_PERIOD_SECONDS, deadline - time.monotonic())
@@ -866,19 +1069,19 @@ class GamepadFinder:
 
     def list_compatible(
         self,
-    ) -> List[Tuple[str, str, bool, List[str], List[str]]]:
-        devices: List[Tuple[str, str, bool, List[str], List[str]]] = []
+    ) -> List[Tuple[str, str, Optional[str], List[str], List[str]]]:
+        devices: List[Tuple[str, str, Optional[str], List[str], List[str]]] = []
         for path in self.list_devices():
             device = self.input_device_class(path)
             try:
-                compatible, missing_axes, missing_keys = self._compatibility(
+                profile, missing_axes, missing_keys = self._matching_profile(
                     device
                 )
                 devices.append(
                     (
                         path,
                         str(device.name),
-                        compatible,
+                        profile.name if profile is not None else None,
                         missing_axes,
                         missing_keys,
                     )
@@ -963,7 +1166,7 @@ class RoverExpress:
         if not self.motors.topology_is_valid():
             LOG.error("Motor loss left no valid left/right drive pair")
             return False
-        LOG.warning("Drive can resume while L2 is held")
+        LOG.warning("Drive can resume while the dead-man trigger is held")
         return True
 
     def _drive_session(self) -> str:
@@ -974,7 +1177,7 @@ class RoverExpress:
         slew_limiter = DriveSlewLimiter()
         period = 1.0 / CONTROL_HZ
         last_command_at = time.monotonic()
-        LOG.info("Drive ready: hold L2 to move; release L2 to stop")
+        LOG.info("Drive ready: hold L2/LT to move; release it to stop")
 
         while not self.stop_event.is_set():
             loop_started = time.monotonic()
@@ -1116,7 +1319,8 @@ def monitor_controller() -> int:
 
     print(
         "Controller monitor only: relays and motors are not initialized.\n"
-        "Move each stick and press L2/R2. Press Ctrl-C to exit."
+        f"Using {gamepad.profile.name} mapping for {gamepad.name}.\n"
+        "Move each stick and press L2/LT and R2/RT. Press Ctrl-C to exit."
     )
     previous: Optional[Tuple[float, float, bool, bool]] = None
     try:
@@ -1132,8 +1336,8 @@ def monitor_controller() -> int:
                 print(
                     f"throttle={throttle:+.3f}  "
                     f"steering={steering:+.3f}  "
-                    f"L2(deadman)={'ON ' if deadman else 'OFF'}  "
-                    f"R2(turbo)={'ON' if turbo else 'OFF'}"
+                    f"deadman={'ON ' if deadman else 'OFF'}  "
+                    f"turbo={'ON' if turbo else 'OFF'}"
                 )
                 previous = state
         print("Controller disconnected.")
@@ -1352,7 +1556,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--list-controllers",
         action="store_true",
-        help="list input devices and whether their standard mapping is compatible",
+        help="list input devices and the matching controller profile, if any",
     )
     parser.add_argument(
         "--monitor-controller",
@@ -1385,13 +1589,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for (
             path,
             name,
-            compatible,
+            profile_name,
             missing_axes,
             missing_keys,
         ) in finder.list_compatible():
-            status = "compatible" if compatible else "not compatible"
+            status = (
+                f"compatible: {profile_name}"
+                if profile_name is not None
+                else "not compatible"
+            )
             print(f"{path}: {name} ({status})")
-            if not compatible:
+            if profile_name is None:
                 if missing_axes:
                     print(f"  missing axes: {', '.join(missing_axes)}")
                 if missing_keys:

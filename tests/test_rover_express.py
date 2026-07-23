@@ -50,11 +50,121 @@ class AxisTests(unittest.TestCase):
             FakeEcodes.ABS_Z: 255,
         }
         gamepad.pressed_keys = {FakeEcodes.BTN_TL, FakeEcodes.BTN_TR}
+        gamepad.profile = rover.PS4_CONTROLLER_PROFILE
 
         self.assertEqual(gamepad.throttle, 1.0)
         self.assertEqual(gamepad.steering, 1.0)
         self.assertTrue(gamepad.deadman)
         self.assertTrue(gamepad.turbo)
+
+    def test_f310_uses_abs_rx_for_steering_and_analog_trigger_axes(self):
+        class FakeEcodes:
+            ABS_Y = 1
+            ABS_RX = 2
+            ABS_Z = 3
+            ABS_RZ = 4
+
+        class FakeAxisInfo:
+            min = 0
+            max = 255
+
+        gamepad = rover.Gamepad.__new__(rover.Gamepad)
+        gamepad.ecodes = FakeEcodes()
+        gamepad.profile = rover.F310_CONTROLLER_PROFILE
+        gamepad.axis_info = {
+            FakeEcodes.ABS_Y: FakeAxisInfo(),
+            FakeEcodes.ABS_RX: FakeAxisInfo(),
+            FakeEcodes.ABS_Z: FakeAxisInfo(),
+            FakeEcodes.ABS_RZ: FakeAxisInfo(),
+        }
+        gamepad.axis_values = {
+            FakeEcodes.ABS_Y: 0,
+            FakeEcodes.ABS_RX: 255,
+            FakeEcodes.ABS_Z: 255,
+            FakeEcodes.ABS_RZ: 255,
+        }
+        gamepad.pressed_keys = set()
+
+        self.assertEqual(gamepad.throttle, 1.0)
+        self.assertEqual(gamepad.steering, 1.0)
+        self.assertTrue(gamepad.deadman)
+        self.assertTrue(gamepad.turbo)
+
+    def test_f310_analog_triggers_use_threshold(self):
+        class FakeEcodes:
+            ABS_Y = 1
+            ABS_RX = 2
+            ABS_Z = 3
+            ABS_RZ = 4
+
+        class FakeAxisInfo:
+            min = 0
+            max = 255
+            value = 0
+
+        gamepad = rover.Gamepad.__new__(rover.Gamepad)
+        gamepad.ecodes = FakeEcodes()
+        gamepad.profile = rover.F310_CONTROLLER_PROFILE
+        gamepad.axis_info = {
+            FakeEcodes.ABS_Z: FakeAxisInfo(),
+            FakeEcodes.ABS_RZ: FakeAxisInfo(),
+        }
+        gamepad.axis_values = {
+            FakeEcodes.ABS_Z: 126,
+            FakeEcodes.ABS_RZ: 128,
+        }
+        gamepad.pressed_keys = set()
+
+        self.assertFalse(gamepad.deadman)
+        self.assertTrue(gamepad.turbo)
+
+    def test_finder_selects_named_f310_profile(self):
+        class FakeEcodes:
+            EV_ABS = 1
+            EV_KEY = 2
+            ABS_Y = 10
+            ABS_Z = 11
+            ABS_RX = 12
+            ABS_RZ = 13
+            BTN_SELECT = 20
+            BTN_START = 21
+            BTN_TL = 22
+            BTN_TR = 23
+            BTN_TL2 = 24
+            BTN_TR2 = 25
+            ABS = {}
+            BTN = {}
+            KEY = {}
+
+        class FakeDevice:
+            name = "Logitech Gamepad F310"
+
+            def capabilities(self):
+                return {
+                    FakeEcodes.EV_ABS: [
+                        FakeEcodes.ABS_Y,
+                        FakeEcodes.ABS_Z,
+                        FakeEcodes.ABS_RX,
+                        FakeEcodes.ABS_RZ,
+                    ],
+                    FakeEcodes.EV_KEY: [
+                        FakeEcodes.BTN_SELECT,
+                        FakeEcodes.BTN_START,
+                        FakeEcodes.BTN_TL,
+                        FakeEcodes.BTN_TR,
+                    ],
+                }
+
+        finder = rover.GamepadFinder.__new__(rover.GamepadFinder)
+        finder.ecodes = FakeEcodes()
+
+        profile, missing_axes, missing_keys = finder._matching_profile(
+            FakeDevice()
+        )
+
+        self.assertEqual(profile, rover.F310_CONTROLLER_PROFILE)
+        self.assertEqual(missing_axes, [])
+        self.assertEqual(missing_keys, [])
 
 
 class MixingTests(unittest.TestCase):

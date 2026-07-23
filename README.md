@@ -35,13 +35,14 @@ motor channels.
 | --- | --- |
 | Left stick vertical | Forward/reverse throttle |
 | Right stick horizontal | Left/right steering |
-| Hold `L2` | Dead-man enable; movement is allowed only while held |
-| Hold `R2` | Turbo mode; raises the limit from 75% to 100% |
-| Hold `Options + Share` for 2 seconds | Stop the rover and terminate Rover Express |
+| Hold `L2` / `LT` | Dead-man enable; movement is allowed only while held |
+| Hold `R2` / `RT` | Turbo mode; raises the limit from 75% to 100% |
+| Hold `Options + Share` or `Start + Back` for 2 seconds | Stop the rover and terminate Rover Express |
 
-`L2` is the only movement gate. Holding it immediately applies the current
-stick commands; releasing it commands zero velocity. Pressing `R2` by itself
-does not move the rover because `L2` must still be held.
+`L2` on the PS4 controller, or `LT` on the Logitech F310, is the only movement
+gate. Holding it immediately applies the current stick commands; releasing it
+commands zero velocity. Pressing `R2` / `RT` by itself does not move the rover
+because the dead-man control must still be held.
 
 > **Important:** There is no neutral-stick arming step. If a stick is displaced
 > when `L2` is pressed, the rover responds immediately.
@@ -60,7 +61,7 @@ The installed `rover-express.service` is started by `systemd` during boot:
 6. The process waits 2 seconds for motor power to settle.
 7. Each Phidgets BLDC channel is attached and configured independently.
 8. The attached motor set is checked for a valid differential-drive topology.
-9. Drive commands become available through the `L2` dead-man button.
+9. Drive commands become available through the dead-man trigger.
 
 The service uses `Restart=no`. If startup times out, the manual exit chord is
 used, or the process exits normally, it remains stopped. Start it explicitly
@@ -72,17 +73,18 @@ Input is read with Python `evdev`, not a fixed `/dev/input/js0` path. This lets
 the program discover controllers even when Linux assigns a different event
 number after a reboot or reconnection.
 
-A compatible controller must expose these standard Linux gamepad controls:
+Rover Express has explicit profiles for:
 
-- `ABS_Y`: left stick vertical axis
-- `ABS_Z`: right stick horizontal axis on the Jetson's Sony driver
-- `BTN_TL`: physical `L2` press on this controller/driver
-- `BTN_TR`: physical `R2` press on this controller/driver
-- `BTN_SELECT`: Share/Select
-- `BTN_START`: Options/Start
+- PS4 controller: left stick `ABS_Y`, right stick horizontal `ABS_Z` on the
+  Jetson's Sony driver, `BTN_TL` for physical `L2`, `BTN_TR` for physical
+  `R2`, and `BTN_SELECT` + `BTN_START` for exit.
+- Logitech G F310: left stick `ABS_Y`, right stick horizontal `ABS_RX`, `ABS_Z`
+  for `LT`, `ABS_RZ` for `RT`, and `BTN_SELECT` + `BTN_START` for exit.
+  Digital `BTN_TL2` / `BTN_TR2` trigger reports are also accepted.
 
-This supports the PS4 controller and other gamepads that publish the same
-standard event mapping.
+On startup and after a controller disconnect, the program scans `/dev/input`
+again, chooses the matching profile for the newly connected controller, and
+then reruns relay power-up, motor attachment, and topology validation.
 
 ### Differential-drive mixing
 
@@ -100,12 +102,13 @@ stick center. During a moving curve, the inside wheels may slow to zero but do
 not reverse. With throttle near neutral, in-place turns remain available but
 are limited to 40% motor duty to reduce tire scrub and drivetrain stress.
 
-Ordinary drive commands are slew-limited to 1.5 duty cycle/s. Releasing `L2`,
-controller loss, motor loss, and shutdown bypass this smoothing and command a
-stop immediately. The resulting straight-line command is limited to:
+Ordinary drive commands are slew-limited to 1.5 duty cycle/s. Releasing the
+dead-man trigger, controller loss, motor loss, and shutdown bypass this
+smoothing and command a stop immediately. The resulting straight-line command
+is limited to:
 
 - Normal mode: `-0.75` to `+0.75`
-- Turbo while holding `R2`: `-1.0` to `+1.0`
+- Turbo while holding `R2` / `RT`: `-1.0` to `+1.0`
 
 The six independently controlled motors also use axle-specific steering
 distribution. Before sending commands to individual motors, the mixed command
@@ -162,7 +165,7 @@ would not be possible.
 
 ### Dead-man control
 
-Velocity commands are zero unless `L2` is currently held.
+Velocity commands are zero unless the dead-man trigger is currently held.
 
 ### Controller disconnect
 
@@ -187,8 +190,8 @@ If a Phidgets detach event occurs or a motor command fails:
 4. The remaining motor topology is validated again.
 
 Driving may resume if at least one motor remains on each side. Rover Express
-terminates if the remaining topology is invalid. If `L2` remains held, current
-stick commands resume after validation.
+terminates if the remaining topology is invalid. If the dead-man trigger
+remains held, current stick commands resume after validation.
 
 ### Process failure and shutdown
 
@@ -242,7 +245,7 @@ installation so a positive mixed command moves both sides forward.
 - Phidgets VINT hub with serial number `765818`
 - Six Phidgets BLDC motor controllers, or a valid subset with both sides present
 - Six active-high motor relay control signals connected to the BOARD pins above
-- PS4 controller or another Linux gamepad with the required standard mapping
+- PS4 controller or Logitech G F310
 - Accessible physical emergency stop
 
 ### Software
@@ -330,7 +333,7 @@ Before applying motor power:
 2. Confirm that all six wheels can rotate without touching the floor.
 3. Keep people, cables, and tools away from the wheels.
 4. Keep the physical emergency stop within reach.
-5. Do not hold `L2` during startup.
+5. Do not hold `L2` / `LT` during startup.
 
 ### 2. Check controller compatibility
 
@@ -343,7 +346,8 @@ python3 rover_express.py --list-controllers
 Expected output resembles:
 
 ```text
-/dev/input/event5: Wireless Controller (compatible)
+/dev/input/event5: Wireless Controller (compatible: PS4 controller)
+/dev/input/event6: Logitech Gamepad F310 (compatible: Logitech F310)
 ```
 
 If the controller is listed as `not compatible`, see
@@ -362,8 +366,8 @@ control changes each field:
 
 - left stick vertical changes `throttle`,
 - right stick horizontal changes `steering`,
-- physical `L2` changes `L2(deadman)`, and
-- physical `R2` changes `R2(turbo)`.
+- physical `L2` / `LT` changes `deadman`, and
+- physical `R2` / `RT` changes `turbo`.
 
 Press `Ctrl-C` when finished. Do not proceed to a powered test if a trigger
 changes `steering` or a centered stick reports a large nonzero value.
@@ -397,32 +401,32 @@ The log should show:
 3. Relays turning ON.
 4. An attachment result for each motor.
 5. A valid left/right motor inventory.
-6. The `Drive ready: hold L2 to move` instruction.
+6. The `Drive ready: hold L2/LT to move` instruction.
 
 ### 6. Verify controls at low risk
 
-Start with both sticks centered and `L2` released:
+Start with both sticks centered and `L2` / `LT` released:
 
 1. Confirm no wheel moves.
-2. Hold `L2` and apply a small forward command.
+2. Hold `L2` / `LT` and apply a small forward command.
 3. Confirm every attached wheel rotates in the physical forward direction.
 4. Test reverse.
 5. Test gentle left and right steering.
-6. Release `L2` and confirm all wheels stop.
-7. Test `R2` only after direction and stopping behavior are correct.
+6. Release `L2` / `LT` and confirm all wheels stop.
+7. Test `R2` / `RT` only after direction and stopping behavior are correct.
 
 If a wheel rotates backward relative to its side, stop the service and correct
 that motor's `direction_sign` in `MOTOR_CONFIGS`.
 
 ### 7. Verify disconnect recovery
 
-While the sticks are centered and `L2` is released:
+While the sticks are centered and `L2` / `LT` is released:
 
 1. Disconnect or power off the controller.
 2. Confirm the logs show braking followed by all relays OFF.
 3. Reconnect within 30 seconds.
 4. Confirm the relays and motors are initialized again.
-5. Confirm the rover does not move while `L2` is released.
+5. Confirm the rover does not move while `L2` / `LT` is released.
 
 ### 8. Verify manual termination
 
@@ -461,8 +465,8 @@ journalctl -u rover-express.service -b
 1. Power on the rover.
 2. Connect or power on the controller within 30 seconds.
 3. Wait for relay power-up and motor initialization.
-4. Hold `L2` to drive.
-5. Hold `R2` with `L2` only when full-speed turbo is needed.
+4. Hold `L2` / `LT` to drive.
+5. Hold `R2` / `RT` with the dead-man trigger only when full-speed turbo is needed.
 
 If no controller is connected within 30 seconds of service startup, Rover
 Express exits. Connecting a controller later does not restart it automatically.
@@ -477,7 +481,7 @@ sudo systemctl start rover-express.service
 Use the controller shutdown chord:
 
 1. Stop and center the rover.
-2. Release `L2`.
+2. Release `L2` / `LT`.
 3. Hold `Options + Share` for two seconds.
 4. Confirm the relays switch OFF.
 
@@ -537,8 +541,8 @@ ls -l /dev/input/event*
 
 If a gamepad is present but reported as `not compatible`, it does not expose
 one or more event codes expected by the script. The command prints the exact
-missing axes and buttons. Use `evtest` to inspect its mapping, then update the
-gamepad mappings in `Gamepad` and `GamepadFinder._compatibility`.
+missing axes and buttons for the closest known profile. Use `evtest` to inspect
+its mapping, then update the entries in `CONTROLLER_PROFILES`.
 
 ### Jetson GPIO permission error
 
@@ -615,7 +619,7 @@ Check all of the following:
 
 - controller was connected before the 30-second timeout,
 - motor inventory is valid,
-- `L2` is currently held,
+- the dead-man trigger is currently held,
 - relay power-up and motor attachment appear in the logs.
 
 ### Rover moves in the wrong direction
@@ -662,7 +666,7 @@ The main tuning values are grouped near the top of `rover_express.py`.
 | Constant | Default | Purpose |
 | --- | ---: | --- |
 | `NORMAL_SPEED_LIMIT` | `0.75` | Standard maximum duty cycle |
-| `TURBO_SPEED_LIMIT` | `1.0` | Maximum while holding `R2` |
+| `TURBO_SPEED_LIMIT` | `1.0` | Maximum while holding `R2` / `RT` |
 | `JOYSTICK_DEADZONE` | `0.08` | Stick drift suppression |
 | `STEERING_EXPO` | `1.7` | Steering response shaping near center |
 | `STEERING_LIMIT` | `0.55` | Maximum shaped steering before speed limit |
