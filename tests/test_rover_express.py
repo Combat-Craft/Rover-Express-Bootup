@@ -166,6 +166,82 @@ class AxisTests(unittest.TestCase):
         self.assertEqual(missing_axes, [])
         self.assertEqual(missing_keys, [])
 
+    def test_finder_selects_logitech_directinput_profile(self):
+        class FakeEcodes:
+            EV_ABS = 1
+            EV_KEY = 2
+            ABS_Y = 10
+            ABS_Z = 11
+            BTN_BASE = 20
+            BTN_BASE2 = 21
+            BTN_BASE3 = 22
+            BTN_BASE4 = 23
+            ABS = {}
+            BTN = {}
+            KEY = {}
+
+        class FakeDevice:
+            name = "Logitech Logitech Dual Action"
+
+            def capabilities(self):
+                return {
+                    FakeEcodes.EV_ABS: [
+                        FakeEcodes.ABS_Y,
+                        FakeEcodes.ABS_Z,
+                    ],
+                    FakeEcodes.EV_KEY: [
+                        FakeEcodes.BTN_BASE,
+                        FakeEcodes.BTN_BASE2,
+                        FakeEcodes.BTN_BASE3,
+                        FakeEcodes.BTN_BASE4,
+                    ],
+                }
+
+        finder = rover.GamepadFinder.__new__(rover.GamepadFinder)
+        finder.ecodes = FakeEcodes()
+
+        profile, missing_axes, missing_keys = finder._matching_profile(
+            FakeDevice()
+        )
+
+        self.assertEqual(profile, rover.LOGITECH_DIRECTINPUT_PROFILE)
+        self.assertEqual(missing_axes, [])
+        self.assertEqual(missing_keys, [])
+
+    def test_logitech_directinput_initializes_stale_axes_at_center(self):
+        class FakeEcodes:
+            ABS_Y = 1
+            ABS_Z = 2
+
+        class FakeAxisInfo:
+            min = 0
+            max = 255
+            value = 0
+
+        class FakeDevice:
+            fd = -1
+            name = "Logitech Logitech Dual Action"
+            path = "/dev/input/event-test"
+
+            def absinfo(self, _code):
+                return FakeAxisInfo()
+
+            def active_keys(self):
+                return []
+
+        gamepad = rover.Gamepad.__new__(rover.Gamepad)
+        gamepad.device = FakeDevice()
+        gamepad.ecodes = FakeEcodes()
+        gamepad.profile = rover.LOGITECH_DIRECTINPUT_PROFILE
+        gamepad.axis_values = {}
+        gamepad.axis_info = {}
+        gamepad.pressed_keys = set()
+
+        gamepad._refresh_state()
+
+        self.assertAlmostEqual(gamepad.throttle, 0.0, places=2)
+        self.assertAlmostEqual(gamepad.steering, 0.0, places=2)
+
 
 class MixingTests(unittest.TestCase):
     def test_steering_expo_softens_small_inputs(self):

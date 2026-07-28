@@ -78,6 +78,7 @@ class ControllerProfile:
     turbo_axes: Tuple[str, ...] = ()
     exit_buttons: Tuple[str, str] = ("BTN_SELECT", "BTN_START")
     analog_press_threshold: float = 0.5
+    initialize_axes_at_center: bool = False
 
     def axis_names(self) -> Tuple[str, ...]:
         names = (
@@ -105,6 +106,22 @@ F310_CONTROLLER_PROFILE = ControllerProfile(
     turbo_buttons=("BTN_TR2",),
 )
 
+LOGITECH_DIRECTINPUT_PROFILE = ControllerProfile(
+    name="Logitech DirectInput",
+    match_names=("logitech dual action",),
+    throttle_axis="ABS_Y",
+    throttle_invert=True,
+    steering_axis="ABS_Z",
+    # DirectInput exposes the shoulder/trigger controls as numbered joystick
+    # buttons rather than BTN_TL/BTN_TR-style gamepad buttons.
+    deadman_buttons=("BTN_BASE",),
+    turbo_buttons=("BTN_BASE2",),
+    exit_buttons=("BTN_BASE3", "BTN_BASE4"),
+    # This HID driver reports all axes at their minimum until movement events
+    # arrive, even when the sticks are physically centered.
+    initialize_axes_at_center=True,
+)
+
 PS4_CONTROLLER_PROFILE = ControllerProfile(
     name="PS4 controller",
     match_names=("wireless controller", "dualshock", "sony"),
@@ -118,6 +135,7 @@ PS4_CONTROLLER_PROFILE = ControllerProfile(
 )
 
 CONTROLLER_PROFILES: Tuple[ControllerProfile, ...] = (
+    LOGITECH_DIRECTINPUT_PROFILE,
     F310_CONTROLLER_PROFILE,
     PS4_CONTROLLER_PROFILE,
 )
@@ -761,7 +779,10 @@ class Gamepad:
             code = self._code(axis_name)
             info = self.device.absinfo(code)
             self.axis_info[code] = info
-            self.axis_values[code] = info.value
+            value = info.value
+            if self.profile.initialize_axes_at_center and info.max > info.min:
+                value = int(round((info.min + info.max) / 2.0))
+            self.axis_values[code] = value
         try:
             self.pressed_keys = set(self.device.active_keys())
         except Exception:
